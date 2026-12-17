@@ -5,7 +5,7 @@
   "plugins": [
     {
       "name": "session-tools",
-      "description": "new-session (background + Remote Control sessions) and session-discovery (list, probe and resume past sessions).",
+      "description": "new-session (background + Remote Control sessions) and session-discovery (list, probe and resume past sessions), plus secret guard and transcript redaction.",
       "source": "./"
     }
   ]
