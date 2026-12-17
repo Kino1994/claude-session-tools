@@ -1,0 +1,24 @@
+---
+name: redact-transcripts
+description: Scan and scrub secrets (API keys, tokens, passwords, private keys, .env values, credentials in URLs) from Claude Code session transcripts in ~/.claude/projects. Use when the user asks to clean, redact or audit secrets in past sessions/transcripts, worries that a session saw a .env or key, or asks what the session-tools secret guard does.
+---
+
+# Redact transcripts
+
+Claude Code keeps every session as JSONL under `~/.claude/projects/`. Anything a tool printed (a `cat .env`, `env` output, a pasted key) stays there in plain text, on disk, outside the repo's `.gitignore`.
+
+Script: `${CLAUDE_SKILL_DIR}/redact.py`
+
+1. **Audit first**: `${CLAUDE_SKILL_DIR}/redact.py --all --dry-run` (or pass specific `.jsonl` files). It prints, per transcript, how many matches of each kind it found. It never prints the secret values. Large histories take minutes: run it in the background.
+2. **Redact** after the user confirms: same command without `--dry-run`. Each secret is overwritten in place by a mask of the same byte length (`[REDACTED:<kind>]****` or `****`), so files keep their size and inode and stay valid JSONL. It is safe on live transcripts, the current one included: appends that land meanwhile are not lost, and a line still being written is left for the next pass. There is no backup (it would keep the secret), and a resumed session sees the masks.
+   - Progress is saved per transcript in `~/.cache/session-tools/redact/`, so a second run only scans new bytes. `--full` rescans from the start (e.g. after the patterns change).
+3. **Remind the user** that redaction is at rest only. Anything already sent to the API went there, and any secret that appeared in a transcript should be **rotated**.
+
+Never read the transcripts yourself to look for secrets, and never echo a value found: that would copy it into this session's transcript.
+
+## What the plugin also does automatically
+
+- `PreToolUse` hook (`hooks/guard_secrets.py`): denies `Read`/`Grep`/`Bash` calls that would print `.env*` (not `.env.example`), private keys, `.aws/credentials`, `.netrc`, `.npmrc`, etc., or dump the whole environment (`env`, `printenv`). `source .env`, `--env-file .env` and `cut -d= -f1 .env` (key names only) are allowed. Bypass: `SESSION_TOOLS_ALLOW_SECRET_READS=1`.
+- Live redaction: `PostToolUse`, `UserPromptSubmit`, `Stop` and `SessionEnd` hooks start a detached worker (one per transcript, via `flock`) that masks the new bytes of the running session's transcript a couple of seconds after they're written. Disable with `SESSION_TOOLS_REDACT_LIVE=0`.
+
+Both are pattern-based guardrails, not guarantees.

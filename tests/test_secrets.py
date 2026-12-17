@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Run: python3 tests/test_secrets.py"""
+import json, os, subprocess, sys, tempfile
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GUARD = os.path.join(ROOT, 'hooks', 'guard_secrets.py')
+sys.path.insert(0, os.path.join(ROOT, 'skills', 'redact-transcripts'))
+import redact
+
+def guard(tool, **ti):
+    env = {k: v for k, v in os.environ.items() if k != 'SESSION_TOOLS_ALLOW_SECRET_READS'}
+    r = subprocess.run([sys.executable, GUARD], input=json.dumps({'tool_name': tool, 'tool_input': ti}),
+                       capture_output=True, text=True, env=env)
+    return r.stdout.strip() != ''
+
+fails = 0
+def check(cond, label):
+    global fails
+    if not cond: fails += 1; print('FAIL', label)
+
+for t, ti in [('Read', {'file_path': '/x/.env'}), ('Read', {'file_path': '/x/.env.local'}),
+              ('Read', {'file_path': '/home/u/.ssh/id_ed25519'}), ('Read', {'file_path': '/home/u/.aws/credentials'}),
+              ('Bash', {'command': 'cat .env'}), ('Bash', {'command': 'cd app && grep KEY .env.production'}),
+              ('Bash', {'command': 'printenv'}), ('Bash', {'command': 'env | sort'}), ('Bash', {'command': 'tail -n5 < .env'}),
+              ('Bash', {'command': 'python3 -c "print(open(\'.env\').read())" .env'}), ('Grep', {'pattern': 'x', 'path': '.env'})]:
+    check(guard(t, **ti), f'should block {t} {ti}')
+for t, ti in [('Read', {'file_path': '/x/.env.example'}), ('Read', {'file_path': '/x/README.md'}),
+              ('Read', {'file_path': '/home/u/.ssh/id_ed25519.pub'}), ('Bash', {'command': 'source .env && npm test'}),
+              ('Bash', {'command': 'cut -d= -f1 .env'}), ('Bash', {'command': 'env FOO=1 make'}),
+              ('Bash', {'command': 'docker run --env-file .env img'}), ('Bash', {'command': 'git status'})]:
+    check(not guard(t, **ti), f'should allow {t} {ti}')
+
+
+def red(text):
+    c = {}
+    raw = json.dumps({'t': text}).encode()
+    new = redact.redact_line(raw, c) or raw
+    return json.loads(new)['t'], raw, new
+
+txt = ('OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\nDEBUG=true\nDB_PASSWORD="hunter2hunter2"\n'
+       'url postgres://bob:s3cretpw@db:5432/x\n{"api_key": "abcd1234efgh"}\nmax_tokens=4096\n'
+       'token = os.getenv("X")\nAKIAIOSFODNN7EXAMPLE\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAxyz\nabcdefghij\n-----END RSA PRIVATE KEY-----')
+s, raw, new = red(txt)
+for secret in ('sk-proj-abc', 'hunter2', 's3cretpw', 'abcd1234efgh', 'AKIAIOSFODNN7EXAMPLE', 'MIIEpAIBAAKCAQEAxyz'):
+    check(secret not in s, f'leaked {secret}')
+for keep in ('DEBUG=true', 'max_tokens=4096', 'os.getenv("X")', 'postgres://bob:', '@db:5432'):
+    check(keep in s, f'over-redacted {keep}')
+check(len(new) == len(raw), 'length changed')
+check(redact.redact_line(new, {}) is None, 'not idempotent')
+
+with tempfile.TemporaryDirectory() as d:
+    redact.STATE_DIR = os.path.join(d, 'state')
+    f = os.path.join(d, 's.jsonl')
+    lines = [{'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': 'GITHUB_TOKEN=ghp_' + 'a' * 36}]}},
+             {'type': 'assistant', 'message': {'content': 'nothing here'}}]
+    raw = [json.dumps(l) + '\n' for l in lines] + ['not json\n']
+    open(f, 'w').writelines(raw); os.chmod(f, 0o600)
+    ino, size = os.stat(f).st_ino, os.path.getsize(f)
+    cnt = redact.redact_file(f)
+    out = open(f).read().splitlines(True)
+    check(sum(cnt.values()) >= 1 and 'ghp_' not in out[0], 'file not redacted')
+    check(out[1] == raw[1] and out[2] == raw[2], 'untouched lines changed')
+    check(json.loads(out[0])['type'] == 'user', 'invalid json after redaction')
+    check(os.stat(f).st_ino == ino and os.path.getsize(f) == size, 'inode/size changed')
+    check(oct(os.stat(f).st_mode & 0o777) == '0o600', 'mode not kept')
+    # live: append a new line plus a partial one; only the complete new line is processed
+    with open(f, 'a') as fh:
+        fh.write(json.dumps({'x': 'STRIPE_KEY=sk_live_' + 'b' * 24}) + '\n' + '{"partial": "sk_live_' + 'c' * 24)
+    cnt = redact.redact_file(f)
+    data = open(f).read()
+    check(cnt == {'stripe': 1} or sum(cnt.values()) >= 1, f'incremental scan missed: {cnt}')
+    check('sk_live_bbbb' not in data and 'sk_live_cccc' in data, 'partial line touched or new line missed')
+    check(redact.redact_file(f) == {}, 'rescanned old bytes')
+print('OK' if not fails else f'{fails} failures'); sys.exit(1 if fails else 0)
