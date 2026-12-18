@@ -13,6 +13,7 @@ Script: `${CLAUDE_SKILL_DIR}/redact.py`
 2. **Redact** after the user confirms: same command without `--dry-run`. Each secret is overwritten in place by a mask of the same byte length (`[REDACTED:<kind>]****` or `****`), so files keep their size and inode and stay valid JSONL. It is safe on live transcripts, the current one included: appends that land meanwhile are not lost, and a line still being written is left for the next pass. There is no backup (it would keep the secret), a resumed session sees the masks, and rewinding to a masked file snapshot restores the mask.
    - Progress is saved per transcript in `~/.cache/session-tools/redact/`, so a second run only scans new bytes. `--full` rescans from the start (e.g. after the patterns change).
 3. **Remind the user** that redaction is at rest only. Anything already sent to the API went there, and any secret that appeared in a transcript should be **rotated**.
+4. **Which to rotate first**: `${CLAUDE_SKILL_DIR}/redact.py --rotation [ROOT ...]` (default roots `~/git ~/code ~/projects ~/work ~/src`). Every masked secret is kept as a salted fingerprint with a hint (variable name, token prefix, `user@host`), never its value; this lists the leaked ones still present in `.env`/key files or the environment. Secrets masked before 0.3.1 have no fingerprint.
 
 Never read the transcripts yourself to look for secrets, and never echo a value found: that would copy it into this session's transcript.
 

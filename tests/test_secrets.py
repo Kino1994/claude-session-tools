@@ -135,4 +135,22 @@ with tempfile.TemporaryDirectory() as d:
     check(redact.redact_text_file(t) == {}, 'unchanged text file rescanned')
     check(redact.redact_text_file(j) and json.load(open(j)), 'json snapshot not redacted or broken')
     check(redact.redact_text_file(b) == {}, 'binary file touched')
+# Leak ledger + rotation check: fingerprints only, live secrets flagged, values never printed
+import io, contextlib
+with tempfile.TemporaryDirectory() as d:
+    redact.STATE_DIR = os.path.join(d, 'state')
+    live, gone = 'sk_live_' + 'L1v3' * 6, 'sk_live_' + 'G0n3' * 6
+    f = os.path.join(d, 't.jsonl')
+    open(f, 'w').write(json.dumps({'m': f'STRIPE_SECRET_KEY={live} and old {gone}'}) + '\n')
+    redact.redact_file(f)
+    ledger = open(os.path.join(redact.STATE_DIR, 'leaks.jsonl')).read()
+    check(live not in ledger and gone not in ledger and 'STRIPE_SECRET_KEY' in ledger, 'ledger stores values or lacks hint')
+    proj = os.path.join(d, 'proj'); os.makedirs(proj)
+    open(os.path.join(proj, '.env'), 'w').write(f'STRIPE_SECRET_KEY={live}\n')
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        redact.rotation_report([proj])
+    rep = out.getvalue()
+    check('1 of them are STILL IN USE' in rep and 'ROTATE' in rep and '.env (STRIPE_SECRET_KEY)' in rep, f'rotation report: {rep}')
+    check(live not in rep and gone not in rep, 'rotation report printed a secret')
 print('OK' if not fails else f'{fails} failures'); sys.exit(1 if fails else 0)

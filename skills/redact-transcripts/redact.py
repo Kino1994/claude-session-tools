@@ -11,6 +11,8 @@ Usage:
   redact.py --all --transcripts-only   only the transcripts
   redact.py --dry-run ...   only report what would be redacted (never prints secrets)
   redact.py --full ...      rescan from the start, ignoring the saved offsets
+  redact.py --rotation [ROOT ...]  which secrets ever masked are STILL in use (.env/key files under
+                            ROOTs and ~/.config, and the environment), so you know what to rotate
   redact.py --hook          hook mode (PostToolUse / UserPromptSubmit / Stop / SessionEnd):
                             read the hook JSON on stdin and redact its transcript_path
                             in a detached worker
@@ -25,7 +27,7 @@ How it stays safe on a live transcript Claude Code is still appending to:
   * one worker per transcript (flock); it keeps going while the file grows.
 No backup is kept: it would keep the secret. NOTE: the transcript format is internal.
 """
-import argparse, fcntl, glob, hashlib, json, os, re, subprocess, sys, time
+import argparse, collections, fcntl, glob, hashlib, json, os, re, subprocess, sys, time
 
 STATE_DIR = os.path.expanduser('~/.cache/session-tools/redact')
 
@@ -93,6 +95,14 @@ def _plausible(v):
     return not ('env' in low and ('.' in v or '(' in v))  # process.env.X, os.getenv(...)
 
 
+LABELS = {}     # secret -> non-secret hint (variable name, token prefix, user@host), for the leak ledger
+PENDING = []    # (kind, secret) masked by redact_line since the last _record()
+
+
+def _name(m):
+    return re.split(r'[\s:=]', m.group(0).strip().replace('export ', ''), 1)[0].strip('"\'')[:60]
+
+
 def find_secrets(s):
     """Return [(kind, secret)] found in a decoded string."""
     out = []
@@ -103,17 +113,25 @@ def find_secrets(s):
             v = m.group(g)
             if not _masked(m.group(0)) and not _masked(v) and (g == 0 or _plausible(v)):
                 out.append((kind, v))
+                if kind == 'url-password':
+                    LABELS.setdefault(v, set()).add(re.sub(r':[^:@]*@', '@', m.group(0))[:80])  # scheme://user@ , without the password
+                else:
+                    pm = re.match(r'[A-Za-z]{2,}[_\-.]?(?:live|test|proj|v1)?[_\-]?', m.group(0))
+                    LABELS.setdefault(v, set()).add(pm.group(0) + '…' if g == 0 and pm else kind)
     for rx in (ENV_ASSIGN, KEY_ASSIGN):
         for m in rx.finditer(s):
             if _plausible(m.group(1)) and not (rx is KEY_ASSIGN and re.fullmatch(r'[a-z][a-z0-9_\-]*', m.group(1))):
                 out.append(('assignment', m.group(1)))
+                LABELS.setdefault(m.group(1), set()).add(_name(m))
     for m in YAML_ASSIGN.finditer(s):
         v = m.group(1)  # unquoted: also needs a digit, symbol or mixed case, so "password: required" is left alone
         if _plausible(v) and (re.search(r'[\d\W_]', v) or (v.lower() != v and v.upper() != v)):
             out.append(('assignment', v))
+            LABELS.setdefault(v, set()).add(_name(m))
     for m in QUOTED_ASSIGN.finditer(s):
         if _plausible(m.group(2)):
             out.append(('assignment', m.group(2)))
+            LABELS.setdefault(m.group(2), set()).add(_name(m))
     return out
 
 
@@ -174,6 +192,7 @@ def redact_line(raw, counts):
         if hits:
             counts[kind] = counts.get(kind, 0) + 1
             ranges += hits
+            PENDING.append((kind, secret))
     if not ranges:
         return None
     new = bytearray(raw)
@@ -235,6 +254,7 @@ def redact_file(path, dry_run=False, full=False):
                 if new is not None and not dry_run:
                     os.pwrite(fd, new, pos)
                 pos += len(raw)
+        _record(path)
         if not dry_run:
             os.fsync(fd)
             _save_offset(path, pos, st.st_ino)
@@ -290,6 +310,8 @@ def redact_text_file(path, dry_run=False, full=False):
         if hits:
             counts[kind] = counts.get(kind, 0) + 1
             ranges += hits
+            PENDING.append((kind, secret))
+    _record(path)
     if ranges and not dry_run:
         fd = os.open(path, os.O_WRONLY)
         try:
@@ -326,6 +348,105 @@ def other_stores(session_id=None):
 
 def redact_any(path, is_jsonl, dry_run=False, full=False):
     return redact_file(path, dry_run, full) if is_jsonl else redact_text_file(path, dry_run, full)
+
+
+LEDGER = 'leaks.jsonl'
+
+
+def fingerprint(secret):
+    """Salted hash: identifies a secret again without storing it (the salt never leaves this machine)."""
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    sp = os.path.join(STATE_DIR, 'salt')
+    try:
+        salt = open(sp, 'rb').read()
+    except OSError:
+        salt = os.urandom(32)
+        fd = os.open(sp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, salt); os.close(fd)
+        salt = open(sp, 'rb').read()
+    return hashlib.sha256(salt + secret.encode('utf-8', 'surrogateescape')).hexdigest()[:24]
+
+
+def _record(path):
+    """Append what was just found in path to the leak ledger: kind, hint, fingerprint. Never the value."""
+    if not PENDING:
+        return
+    rows = {(fingerprint(v), k, ' / '.join(sorted(LABELS.get(v) or {k}))) for k, v in PENDING}
+    PENDING.clear()
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(STATE_DIR, LEDGER), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, 'a') as fh:
+        for fp, kind, label in sorted(rows):
+            fh.write(json.dumps({'fp': fp, 'kind': kind, 'label': label, 'file': path,
+                                 'at': time.strftime('%Y-%m-%d')}) + '\n')
+
+
+LIVE_GLOBS = ['~/.env*', '~/.config/**/*.env', '~/.config/**/*.key', '~/.config/**/*credentials*', '~/.aws/credentials',
+              '~/.netrc', '~/.npmrc', '~/.pypirc', '~/.git-credentials', '~/.docker/config.json']
+
+
+def live_secrets(roots):
+    """{fingerprint: where} for secrets in use now: .env/key files under roots and ~/.config, and the environment."""
+    found = {}
+    def add(v, where):
+        if len(v) >= 6 and _plausible(v):
+            found.setdefault(fingerprint(v), where)
+    for k, v in os.environ.items():
+        add(v, f'env ${k}')
+    files = set()
+    for g in LIVE_GLOBS:
+        files.update(glob.glob(os.path.expanduser(g), recursive=True))
+    skip = {'.git', 'node_modules', '.venv', 'venv', '__pycache__', 'dist', 'build', '.cache', 'target'}
+    for root in roots:
+        for dp, dirs, fs in os.walk(os.path.expanduser(root)):
+            dirs[:] = [d for d in dirs if d not in skip]
+            files.update(os.path.join(dp, f) for f in fs
+                         if re.match(r'^(?:\.env(?:\..+)?|.+\.env|.+\.key|.*credentials.*|secrets?\..+)$', f)
+                         and not f.endswith(('.example', '.sample', '.template', '.dist', '.pub')))
+    for f in sorted(files):
+        try:
+            if not os.path.isfile(f) or os.path.getsize(f) > 1_000_000:
+                continue
+            text = open(f, errors='ignore').read()
+        except OSError:
+            continue
+        where = f.replace(os.path.expanduser('~'), '~')
+        for line in text.splitlines():  # every KEY=value, plus anything shaped like a secret
+            m = re.match(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*["\']?(.*?)["\']?\s*$', line)
+            if m:
+                add(m.group(2), f'{where} ({m.group(1)})')
+        for _, v in find_secrets(text):
+            add(v, where)
+        if f.endswith('.key') or 'PRIVATE KEY' in text:
+            add(text.strip(), where)
+    return found
+
+
+def rotation_report(roots):
+    try:
+        rows = [json.loads(l) for l in open(os.path.join(STATE_DIR, LEDGER))]
+    except OSError:
+        print('No leak ledger yet: it fills as redact.py masks secrets (0.3.1+).')
+        return 0
+    leaks = {}
+    for r in rows:
+        e = leaks.setdefault(r['fp'], {'kind': r['kind'], 'labels': set(), 'files': set(), 'first': r['at'], 'last': r['at']})
+        e['labels'].update(r['label'].split(' / ')); e['files'].add(r['file'])
+        e['first'], e['last'] = min(e['first'], r['at']), max(e['last'], r['at'])
+    live = live_secrets(roots)
+    still = [(fp, e) for fp, e in leaks.items() if fp in live]
+    print(f'{len(leaks)} distinct secrets seen in Claude Code files; {len(still)} of them are STILL IN USE on this machine.\n')
+    for fp, e in sorted(still, key=lambda x: -len(x[1]['files'])):
+        sessions = {re.sub(r'.*/([0-9a-f-]{36}).*', r'\1', f) for f in e['files']}
+        print(f"ROTATE  {e['kind']:14} {', '.join(sorted(e['labels']))[:60]:60}  in {len(e['files'])} files "
+              f"({len(sessions)} sessions), {e['first']}..{e['last']}\n        still live in: {live[fp]}")
+    gone = len(leaks) - len(still)
+    if gone:
+        print(f'\n{gone} others were not found in your .env/key files or environment: already rotated, or kept '
+              'somewhere this check does not look (a password manager, a dashboard). Kinds: ' +
+              ', '.join(f'{k}={n}' for k, n in sorted(collections.Counter(
+                  e['kind'] for fp, e in leaks.items() if fp not in live).items())))
+    return 0
 
 
 def worker(path, delay):
@@ -378,11 +499,15 @@ def main():
     ap.add_argument('--hook', action='store_true')
     ap.add_argument('--transcripts-only', action='store_true', help='with --all: skip the other stores')
     ap.add_argument('--worker')
+    ap.add_argument('--rotation', nargs='*', metavar='ROOT',
+                    help='which secrets seen in Claude Code files are still in use (default roots: ~/git ~/code ~/projects ~/work)')
     a = ap.parse_args()
     if a.hook:
         return hook_mode()
     if a.worker:
         return worker(a.worker, 2.0)
+    if a.rotation is not None:
+        return rotation_report(a.rotation or ['~/git', '~/code', '~/projects', '~/work', '~/src'])
     files = {f: not f.endswith(('.md', '.txt')) for f in a.files}
     if a.all:
         files.update((f, True) for f in glob.glob(os.path.join(CLAUDE, 'projects/**/*.jsonl'), recursive=True))

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- Leak ledger and rotation check. Every secret redact.py masks is recorded in
+  `~/.cache/session-tools/redact/leaks.jsonl` (mode 600) as a salted fingerprint plus a non-secret hint (the
+  variable name, token prefix or `scheme://user@host`), never the value. `redact.py --rotation [ROOT ...]`
+  compares those fingerprints with the secrets in use now (`.env`/key/credential files under the roots and
+  `~/.config`, and the environment) and lists the leaked ones that are still live, i.e. what to rotate first.
+
 ## 0.3.0
 
 - Redaction now covers the other places Claude Code keeps what a session saw, not just the transcripts:
