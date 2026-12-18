@@ -4,7 +4,11 @@ historical or live.
 
 Usage:
   redact.py [FILE ...]      redact the given transcripts
-  redact.py --all           redact every transcript under ~/.claude/projects
+  redact.py --all           redact every transcript under ~/.claude/projects, plus the other places
+                            Claude Code keeps what a session saw: prompt history (history.jsonl),
+                            large tool outputs (tool-results/), snapshots of edited files
+                            (file-history/), memory notes, the paste cache and background jobs
+  redact.py --all --transcripts-only   only the transcripts
   redact.py --dry-run ...   only report what would be redacted (never prints secrets)
   redact.py --full ...      rescan from the start, ignoring the saved offsets
   redact.py --hook          hook mode (PostToolUse / UserPromptSubmit / Stop / SessionEnd):
@@ -40,13 +44,32 @@ PATTERNS = [
     ('huggingface', re.compile(r'\bhf_[A-Za-z0-9]{30,}'), 0),
     ('npm', re.compile(r'\bnpm_[A-Za-z0-9]{36}\b'), 0),
     ('jwt', re.compile(r'\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}'), 0),
+    ('resend', re.compile(r'\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}'), 0),
+    ('google-oauth', re.compile(r'\bGOCSPX-[A-Za-z0-9_\-]{20,}'), 0),
+    ('sendgrid', re.compile(r'\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{30,}'), 0),
+    ('telegram', re.compile(r'\b\d{8,10}:AA[A-Za-z0-9_\-]{33}\b'), 0),
+    ('digitalocean', re.compile(r'\bdo[por]_v1_[a-f0-9]{64}\b'), 0),
+    ('supabase', re.compile(r'\bsbp_[a-f0-9]{40}\b'), 0),
+    ('pypi', re.compile(r'\bpypi-AgE[A-Za-z0-9_\-]{50,}'), 0),
     ('url-password', re.compile(r'\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s:/@"\']+:([^\s@/"\']{3,})@'), 1),
+    # Authorization: Bearer xxx / -H "Authorization: token xxx" / a bare "Bearer xxx"
+    ('bearer', re.compile(r'(?i)\b(?:authorization|x-api-key|api-key|x-auth-token)\s*:\s*(?:(?:bearer|token|basic)\s+)?'
+                          r'([A-Za-z0-9._~+/\-]{12,}=*)'), 1),
+    ('bearer', re.compile(r'\b[Bb]earer\s+([A-Za-z0-9._~+/\-]{20,}=*)'), 1),
+    ('cli-password', re.compile(r'(?:^|\s)(?:-u|--user)\s+["\']?[^\s:"\'$`]+:([^\s"\'@`)]{4,})'), 1),  # curl -u user:pass
+    ('cli-password', re.compile(r'\b(?:mysql|mysqldump|mariadb|mysqladmin)\b[^\n|;&]*?\s-p([^\s"\'`$][^\s"\'`)]{3,})'), 1),
 ]
 _KEYWORDS = r'(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?|AUTH|DSN|CONN(?:ECTION)?_?STR(?:ING)?)'
 # .env / shell style, case-sensitive so ordinary code isn't hit: UPPER_NAME=value
 ENV_ASSIGN = re.compile(r'(?m)^[ \t]*(?:export[ \t]+)?[A-Z0-9_]{0,40}' + _KEYWORDS + r'[A-Z0-9_]{0,40}[ \t]*=[ \t]*["\']?([^\s"\'#]{6,})')
 # JSON / YAML / code with a quoted value: "api_key": "value". Anchored on the keyword (fast).
 QUOTED_ASSIGN = re.compile(r'(?i)' + _KEYWORDS + r'[A-Za-z0-9_.\-]{0,40}["\']?[ \t]*[:=][ \t]*(["\'])([^"\'\s]{6,})\1')
+# UPPER_NAME ending in KEY (APP_KEY, MASTER_KEY): env style only, where it is rarely anything but a secret
+KEY_ASSIGN = re.compile(r'(?m)^[ \t]*(?:export[ \t]+)?(?![A-Z0-9_]*(?:PUBLIC|PUBLISHABLE|LOOKUP|SORT|CACHE|PARTITION))'
+                        r'[A-Z0-9_]{0,40}KEY[ \t]*=[ \t]*["\']?([^\s"\'#]{12,})')
+# YAML / ini with an unquoted value: password: hunter2x
+YAML_ASSIGN = re.compile(r'(?im)^[ \t]*[A-Za-z0-9_.\-]*(?:password|passwd|secret|token|api_?key)[A-Za-z0-9_.\-]*'
+                         r'[ \t]*:[ \t]+([^\s"\'#{}\[\],;]{6,})[ \t]*$')
 BLOB = re.compile(r'[A-Za-z0-9+/=\s]+')
 
 
@@ -59,8 +82,14 @@ def _plausible(v):
     if _masked(v) or v.startswith(('$', '<', '{', '%')) or v.isdigit():
         return False
     low = v.lower()
-    if low in ('true', 'false', 'null', 'none', 'undefined', 'changeme', 'xxxxxx'):
+    if low in ('true', 'false', 'null', 'none', 'undefined', 'changeme', 'xxxxxx', 'pass', 'password', 'passwd',
+               'secret', 'token', 'mypassword', 'yourpassword', 'your_password', 'your-password', 'apikey', 'api_key',
+               'your_token', 'your-token', 'your_api_key', 'your-api-key', 'mypass', 'mysecret', 'hunter2'):
         return False
+    if re.fullmatch(r'[A-Z][A-Z0-9_]*', v) or re.fullmatch(r'(?i)(?:my|your)[a-z_\-]*', v):
+        return False  # placeholders: API_KEY, MIGADU_USER, myPassword
+    if '(' in v or v.endswith(';') or re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+', v):
+        return False  # code: os.getenv(...), request.headers.token, x;
     return not ('env' in low and ('.' in v or '(' in v))  # process.env.X, os.getenv(...)
 
 
@@ -72,11 +101,16 @@ def find_secrets(s):
     for kind, rx, g in PATTERNS:
         for m in rx.finditer(s):
             v = m.group(g)
-            if not _masked(m.group(0)) and not _masked(v):
+            if not _masked(m.group(0)) and not _masked(v) and (g == 0 or _plausible(v)):
                 out.append((kind, v))
-    for m in ENV_ASSIGN.finditer(s):
-        if _plausible(m.group(1)):
-            out.append(('assignment', m.group(1)))
+    for rx in (ENV_ASSIGN, KEY_ASSIGN):
+        for m in rx.finditer(s):
+            if _plausible(m.group(1)) and not (rx is KEY_ASSIGN and re.fullmatch(r'[a-z][a-z0-9_\-]*', m.group(1))):
+                out.append(('assignment', m.group(1)))
+    for m in YAML_ASSIGN.finditer(s):
+        v = m.group(1)  # unquoted: also needs a digit, symbol or mixed case, so "password: required" is left alone
+        if _plausible(v) and (re.search(r'[\d\W_]', v) or (v.lower() != v and v.upper() != v)):
+            out.append(('assignment', v))
     for m in QUOTED_ASSIGN.finditer(s):
         if _plausible(m.group(2)):
             out.append(('assignment', m.group(2)))
@@ -98,6 +132,17 @@ def _strings(o, key=None):
 def mask(n, kind):
     tag = f'[REDACTED:{kind}]'
     return (tag + '*' * (n - len(tag)) if n >= len(tag) else '*' * n).encode()
+
+
+def _merge(ranges):
+    ranges = sorted(ranges, key=lambda r: (r[0], -(r[1] - r[0])))
+    merged = []
+    for s, e, k in ranges:
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e, k])
+    return merged
 
 
 def redact_line(raw, counts):
@@ -131,15 +176,8 @@ def redact_line(raw, counts):
             ranges += hits
     if not ranges:
         return None
-    ranges.sort(key=lambda r: (r[0], -(r[1] - r[0])))
-    merged = []
-    for s, e, k in ranges:
-        if merged and s <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], e)
-        else:
-            merged.append([s, e, k])
     new = bytearray(raw)
-    for s, e, k in merged:
+    for s, e, k in _merge(ranges):
         new[s:e] = mask(e - s, k)
     new = bytes(new)
     if new == raw:
@@ -205,6 +243,91 @@ def redact_file(path, dry_run=False, full=False):
     return counts
 
 
+CLAUDE = os.path.expanduser('~/.claude')
+TEXT_MAX = 50_000_000
+
+
+def redact_text_file(path, dry_run=False, full=False):
+    """Mask secrets in a file that is not a transcript (tool output, file snapshot, pasted text,
+    memory note): whole-file scan, same-length masks in place, skipped while unchanged."""
+    counts = {}
+    try:
+        st = os.stat(path)
+        if st.st_size == 0 or st.st_size > TEXT_MAX:
+            return counts
+        stamp = [st.st_ino, st.st_size, st.st_mtime_ns]
+        if not (full or dry_run):
+            try:
+                with open(_state_path(path)) as fh:
+                    if json.load(fh).get('stamp') == stamp:
+                        return counts
+            except Exception:
+                pass
+        with open(path, 'rb') as fh:
+            raw = fh.read()
+    except OSError:
+        return counts
+    if b'\0' in raw[:8192]:
+        return counts  # binary (PDF, image...)
+    text = raw.decode('utf-8', 'surrogateescape')
+    ranges = []
+    if path.endswith('.json'):  # values are quoted and escaped: scan it like a transcript line
+        new = redact_line(raw, counts)
+        if new is not None:
+            i = 0
+            while i < len(raw):
+                if raw[i] != new[i]:
+                    j = i
+                    while j < len(raw) and raw[j] != new[j]:
+                        j += 1
+                    ranges.append((i, j, None))
+                    i = j
+                i += 1
+        text = ''
+    for kind, secret in set(find_secrets(text)):
+        b = secret.encode('utf-8', 'surrogateescape')
+        hits = [(m.start(), m.end(), kind) for m in re.finditer(re.escape(b), raw)] if len(b) >= 3 else []
+        if hits:
+            counts[kind] = counts.get(kind, 0) + 1
+            ranges += hits
+    if ranges and not dry_run:
+        fd = os.open(path, os.O_WRONLY)
+        try:
+            for s, e, k in _merge(ranges):  # only the secret bytes: never rewrite the rest of the file
+                os.pwrite(fd, new[s:e] if k is None else mask(e - s, k), s)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        st = os.stat(path)
+        stamp = [st.st_ino, st.st_size, st.st_mtime_ns]
+    if not dry_run:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        with open(_state_path(path), 'w') as fh:
+            json.dump({'path': os.path.realpath(path), 'stamp': stamp}, fh)
+    return counts
+
+
+def other_stores(session_id=None):
+    """Files outside the session transcripts where secrets end up: (path, is_jsonl).
+    With session_id, only what that session writes. Never Claude's own credentials or config
+    (.credentials.json, ~/.claude.json, settings, sessions/, daemon/): masking them breaks login."""
+    g = lambda p: glob.glob(os.path.join(CLAUDE, p), recursive=True)
+    out = [(os.path.join(CLAUDE, 'history.jsonl'), True)]  # prompts you typed or pasted
+    sid = session_id or '*'
+    out += [(p, True) for p in g(f'projects/*/{sid}/**/*.jsonl.record')]       # subagent model calls
+    out += [(p, False) for p in g(f'projects/*/{sid}/tool-results/**/*')]      # large tool outputs
+    out += [(p, False) for p in g(f'file-history/{sid}/**/*')]                 # snapshots of edited files
+    if not session_id:
+        out += [(p, False) for p in g('projects/*/memory/**/*.md')]           # memory, re-sent every session
+        out += [(p, False) for p in g('paste-cache/**/*')]
+        out += [(p, True) for p in g('jobs/**/*.jsonl')] + [(p, False) for p in g('jobs/**/*.json')]
+    return [(p, j) for p, j in out if os.path.isfile(p)]
+
+
+def redact_any(path, is_jsonl, dry_run=False, full=False):
+    return redact_file(path, dry_run, full) if is_jsonl else redact_text_file(path, dry_run, full)
+
+
 def worker(path, delay):
     """One detached worker per transcript; it keeps going while the file grows."""
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
@@ -222,6 +345,10 @@ def worker(path, delay):
                 break
         except OSError:
             break
+    sid = os.path.basename(path)[:-len('.jsonl')]
+    if re.fullmatch(r'[0-9a-f-]{36}', sid):  # main transcript: also what this session wrote elsewhere
+        for p, is_jsonl in other_stores(sid):
+            redact_any(p, is_jsonl)
     return 0
 
 
@@ -249,27 +376,30 @@ def main():
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--full', action='store_true')
     ap.add_argument('--hook', action='store_true')
+    ap.add_argument('--transcripts-only', action='store_true', help='with --all: skip the other stores')
     ap.add_argument('--worker')
     a = ap.parse_args()
     if a.hook:
         return hook_mode()
     if a.worker:
         return worker(a.worker, 2.0)
-    files = list(a.files)
+    files = {f: not f.endswith(('.md', '.txt')) for f in a.files}
     if a.all:
-        files += glob.glob(os.path.expanduser('~/.claude/projects/**/*.jsonl'), recursive=True)
+        files.update((f, True) for f in glob.glob(os.path.join(CLAUDE, 'projects/**/*.jsonl'), recursive=True))
+        if not a.transcripts_only:
+            files.update(other_stores())
     if not files:
         ap.error('give transcript files or --all')
     total, touched = {}, 0
-    for f in sorted(set(files)):
-        c = redact_file(f, a.dry_run, a.full)
+    for f in sorted(files):
+        c = redact_any(f, files[f], a.dry_run, a.full)
         if c:
             touched += 1
             print(f'{"would redact" if a.dry_run else "redacted"} {sum(c.values()):>4}  {f}  '
                   f'({", ".join(f"{k}={v}" for k, v in sorted(c.items()))})', flush=True)
             for k, v in c.items():
                 total[k] = total.get(k, 0) + v
-    print(f'{len(set(files))} transcripts scanned, {touched} with secrets, '
+    print(f'{len(files)} files scanned, {touched} with secrets, '
           f'{sum(total.values())} {"would be " if a.dry_run else ""}redacted'
           + (f' ({", ".join(f"{k}={v}" for k, v in sorted(total.items()))})' if total else ''))
     return 0
