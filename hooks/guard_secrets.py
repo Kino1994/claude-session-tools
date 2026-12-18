@@ -11,7 +11,7 @@ import fnmatch, json, os, re, shlex, subprocess, sys, time
 SAFE_SUFFIXES = ('.example', '.sample', '.template', '.dist', '.defaults', '.tpl', '.schema')
 SENSITIVE_NAME = re.compile(
     r'^(?:\.env(?:\..+)?|.+\.env|\.envrc|id_(?:rsa|dsa|ecdsa|ed25519)|\.netrc|_netrc|\.pgpass|\.npmrc|\.pypirc|'
-    r'\.git-credentials|credentials(?:\.json)?|secrets?\.(?:ya?ml|json|toml|env)|service[-_]account.*\.json|'
+    r'\.git-credentials|\.?credentials(?:\.json)?|application_default_credentials\.json|secrets?\.(?:ya?ml|json|toml|env)|service[-_]account.*\.json|'
     r'.+\.(?:pem|key|p12|pfx|jks|keystore|ppk))$')
 SENSITIVE_PATH = re.compile(r'(?:^|/)(?:\.aws/credentials|\.docker/config\.json|\.kube/config|\.config/gh/hosts\.yml)$')
 
@@ -179,13 +179,68 @@ def literal_text_out(cmd):
     return ''.join(out)
 
 
+INTERPRETER = re.compile(r'^(?:python[\d.]*|pypy3?|node|nodejs|deno|bun|ruby|perl|php|Rscript|osascript)$')
+CODE_FLAG = re.compile(r'^(?:-[a-zA-Z]*[ceErp]|--eval|--print|eval)$')
+
+
+FILE_ACCESS = re.compile(r'(?:\bopen|\bPath|read_text|read_bytes|readFileSync|readFile|createReadStream|load_dotenv|'
+                         r'dotenv_values|config|expanduser|File\.(?:read|open|readlines)|IO\.read|fopen|'
+                         r'file_get_contents|parse_ini_file|slurp|readTextFile|Bun\.file|loadtxt|read_csv)\b[^)]*$')
+
+
+PRINT_CALL = re.compile(r'(?:\bprint|\bpprint|\bputs|\bpp|\bp|\bsay|\becho|console\.(?:log|dir|error|info)|'
+                        r'(?:sys|process)\.stdout\.write|\bwrite|json\.dumps|JSON\.stringify)\s*\(|'
+                        r'\b(?:print|puts|say|echo)\s+')
+
+
+def no_content_grep(args):
+    shorts = ''.join(a[1:] for a in args if a.startswith('-') and not a.startswith('--'))
+    longs = {a.split('=')[0] for a in args if a.startswith('--')}
+    if set(shorts) & set('lLcq') or longs & {'--files-with-matches', '--files-without-match', '--count', '--quiet', '--silent'}:
+        return True
+    pats = [a for a in args if not a.startswith('-')]
+    return 'o' in shorts and bool(pats) and re.fullmatch(r"\^\[[A-Za-z0-9_-]+\][+*]", pats[0]) is not None
+
+
+def inline_code(cmd):
+    """Only the code an interpreter runs: the argument of python -c / node -e / ..., and heredoc
+    bodies fed to an interpreter. Not the rest of the command, so `. app.env; curl ... | python3 -c
+    'import json'` is not mistaken for Python reading app.env."""
+    if not INLINE_CODE.search(cmd):
+        return []
+    out = []
+    for m in HEREDOC.finditer(cmd):
+        line = cmd[cmd.rfind('\n', 0, m.start()) + 1:m.start()]
+        if any(INTERPRETER.match(os.path.basename(t)) for t in re.split(r'[\s;&|()]+', line)):
+            out.append(m.group(3))
+    try:
+        lx = shlex.shlex(literal_text_out(cmd), posix=True, punctuation_chars=True)
+        lx.whitespace_split = True
+        toks = list(lx)
+    except ValueError:
+        return out + [cmd]  # unparseable: fall back to the whole command
+    for i, t in enumerate(toks):
+        if not INTERPRETER.match(os.path.basename(t)):
+            continue
+        for j in range(i + 1, len(toks) - 1):
+            if toks[j] and set(toks[j]) <= set(';&|()<>'):
+                break
+            if CODE_FLAG.match(toks[j]):  # node -p / --print prints the expression's value
+                out.append(('print(' if toks[j] in ('-p', '--print') else '') + toks[j + 1])
+                break
+    return out
+
+
 def check_bash(cmd, cwd=None, depth=0):
     cwd = cwd or os.getcwd()
-    if INLINE_CODE.search(cmd):
-        for w in WORD.findall(cmd):
-            if is_sensitive(w):
-                return f'Inline code would read `{w}`, which likely holds secrets.'
-        if ENV_DUMP_CODE.search(cmd):
+    for code in inline_code(cmd):
+        for m in WORD.finditer(code):
+            # Only a direct dump: print(open('.env').read()). Mentioning the file (docs being edited)
+            # or loading it into a variable to use the key without showing it is fine.
+            stmt = re.split(r'[;\n]', code[max(0, m.start() - 160):m.start()])[-1]
+            if is_sensitive(m.group(0)) and FILE_ACCESS.search(stmt) and PRINT_CALL.search(stmt):
+                return f'Inline code would read `{m.group(0)}`, which likely holds secrets.'
+        if ENV_DUMP_CODE.search(code):
             return 'Inline code would print every environment variable, including secrets.'
     cmd = literal_text_out(cmd)
     segments = re.split(r'\|\||&&|[|;&\n]|\$\(|`', cmd)
@@ -221,8 +276,15 @@ def check_bash(cmd, cwd=None, depth=0):
                 return r
         if prog == 'cut' and any(t in ('-f1', '-f', '1') for t in args) and any(t in ('-d=', "-d'='") or t == '=' for t in args):
             continue  # cut -d= -f1 FILE: lists key names only
+        if prog in ('grep', 'egrep', 'fgrep', 'rg') and no_content_grep(args):
+            continue  # -l / -c / -q, or -o '^[A-Z_]+': file names, counts or key names only
         if prog in READERS or (prog in ('python', 'python3', 'node', 'ruby', 'perl') and ('-c' in args or '-e' in args)):
-            for t in args:
+            files = args
+            if prog in ('grep', 'egrep', 'fgrep', 'rg', 'ag') and not any(a in ('-e', '-f', '--regexp', '--file') or
+                                                                       a.startswith(('--regexp=', '--file=')) for a in args):
+                pos = [a for a in args if not a.startswith('-')]
+                files = [a for a in args if a not in pos[:1]]  # the first positional is the pattern
+            for t in files:
                 if is_sensitive(t):
                     return f'`{prog}` would print the contents of `{t}`, which likely holds secrets.'
         if re.search(r'<\s*\S+', seg):
