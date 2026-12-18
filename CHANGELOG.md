@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.4
+
+- Prompt check (`UserPromptSubmit`, `hooks/check_prompt.py`): a prompt that contains something shaped like
+  a secret is blocked before it is sent, and the user is told what kind and how long, never the value.
+  Prompts are the one path output masking can't cover: they go to the model as typed. Verified with a real
+  session: the model never received it and `history.jsonl` didn't store it; Claude Code still writes the
+  blocked prompt into two local transcript records (never sent), which live redaction masks within seconds.
+  Placeholders (`<TOKEN>`, `$API_KEY`, `your_api_key`) pass; start a prompt with `!secret-ok` to send it
+  anyway. Off with `SESSION_TOOLS_PROMPT_CHECK=0`.
+
 ## 0.4.3
 
 - Finer secret-printing CLI rules: `docker inspect -f '{{.State.Status}}'` (a format that doesn't touch

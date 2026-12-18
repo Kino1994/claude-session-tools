@@ -176,6 +176,22 @@ for c in ['echo "$(env)"', 'echo "`printenv`"','ls; env', 'ls | env', 'true && p
           'echo "$(echo "$(cat .env)")"', 'make 2>&1 | env', 'echo "key: $(cat .env)"']:
     check(guard('Bash', command=c), f'should block {c}')
 
+# 0.4.4: prompt check
+PROMPT = os.path.join(ROOT, 'hooks', 'check_prompt.py')
+def prompt_blocked(text, **env):
+    r = subprocess.run([sys.executable, PROMPT], input=json.dumps({'prompt': text}), capture_output=True, text=True,
+                       env={**os.environ, **env})
+    return json.loads(r.stdout) if r.stdout.strip() else None
+pk = 'sk_live_' + 'P9q' * 8
+out = prompt_blocked(f'here is my key {pk} use it')
+check(out and out.get('decision') == 'block' and pk not in out.get('reason', ''), 'prompt with key not blocked, or echoed')
+check(out and 'stripe' in out['reason'], 'block reason lacks the kind')
+for text in ['deploy it', 'use $STRIPE_KEY please', 'the token is <TOKEN>', 'set your_api_key in the env',
+             'postgres://user:<PASSWORD>@host/db']:
+    check(prompt_blocked(text) is None, f'prompt false positive: {text}')
+check(prompt_blocked(f'!secret-ok {pk}') is None, 'override marker ignored')
+check(prompt_blocked(f'key {pk}', SESSION_TOOLS_PROMPT_CHECK='0') is None, 'off switch ignored')
+
 # 0.4: PostToolUse output masking (payload shapes captured from Claude Code)
 MASKER = os.path.join(ROOT, 'hooks', 'mask_output.py')
 GUARD_MODE = lambda payload: subprocess.run([sys.executable, GUARD], input=json.dumps(payload), capture_output=True,
