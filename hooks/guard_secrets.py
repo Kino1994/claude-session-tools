@@ -24,15 +24,23 @@ ENV_DUMPERS = {'printenv', 'env', 'export', 'set', 'declare'}
 SECRET_CLIS = [
     ('printenv', r'\S'), ('railway', r'^\s*(?:variables|vars|variable)\b'), ('heroku', r'^\s*config\b'),
     ('gh', r'^\s*auth\s+(?:token|status\s+.*-t|status\s+.*--show-token)'), ('kubectl', r'\bsecrets?\b'),
-    ('docker', r'^\s*(?:inspect|container\s+inspect|compose\s+config)\b'), ('docker-compose', r'^\s*config\b'),
+    # inspect dumps Config.Env unless --format picks something else; compose config interpolates .env values
+    # unless it only lists names (--services, --volumes...)
+    ('docker', r'^\s*(?:inspect|container\s+inspect)\b', lambda r: re.search(r'(?:--format|-f)[\s=]', r) and
+     not re.search(r'Env|Config|\{\{\s*json\s+\.\s*\}\}', r)),
+    ('docker', r'^\s*compose\b.*\bconfig\b', lambda r: re.search(COMPOSE_NAMES_ONLY, r)),
+    ('docker-compose', r'\bconfig\b', lambda r: re.search(COMPOSE_NAMES_ONLY, r)),
     ('aws', r'^\s*(?:configure\s+(?:get|export-credentials)|sts\s+get-session-token|secretsmanager\s+get-secret-value|ssm\s+get-parameters?\b.*--with-decryption)'),
     ('gcloud', r'\bprint-(?:access|identity)-token\b|\bsecrets\s+versions\s+access\b'),
     ('stripe', r'^\s*config\b'), ('vercel', r'^\s*env\s+(?:pull|ls)\b'), ('netlify', r'^\s*env:(?:list|get)\b'),
     ('doppler', r'^\s*secrets\b'), ('op', r'^\s*(?:read|item\s+get)\b'), ('vault', r'^\s*(?:kv\s+get|read)\b'),
     ('pass', r'^\s*(?:show\s+)?\S'), ('security', r'find-(?:generic|internet)-password\b.*-[wg]'),
-    ('wrangler', r'\bsecret\b'), ('npm', r'^\s*(?:token\s+list|config\s+(?:get|list)\b)'),
+    ('wrangler', r'\bsecret\b'), ('npm', r'^\s*token\s+list\b'),
+    # only auth settings: `npm config get prefix` is a path, and `npm config list` already prints "(protected)"
+    ('npm', r'(?i)^\s*(?:config|c)\s+get\s+\S*(?:auth|token|password|_pass|certfile|keyfile)'),
     ('git', r'^\s*(?:config\b.*credential|credential\s+fill)'), ('supabase', r'\bstatus\b|\bsecrets\s+list\b'),
 ]
+COMPOSE_NAMES_ONLY = r'--(?:services|volumes|profiles|images|networks|hash)\b|(?:^|\s)(?:-q|--quiet)\b'
 SECRET_VAR = re.compile(r'\$\{?[A-Za-z_]*(?:KEY|TOKEN|SECRET|PASSW(?:OR)?D|PASSPHRASE|CREDENTIAL|DSN)[A-Za-z_]*\}?', re.I)
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'}
 # Inline code: python -c, node -e, perl -e, php -r, ... or a heredoc fed to an interpreter.
@@ -323,8 +331,8 @@ def check_bash(cmd, cwd=None, depth=0):
                     or (prog == 'set' and not args):
                 return f'`{prog}` would print every environment variable, including secrets.'
         rest = seg.split(toks[0], 1)[-1] if toks[0] in seg else ' '.join(args)
-        for cli, rx in SECRET_CLIS:
-            if prog == cli and re.search(rx, rest):
+        for cli, rx, *unless in SECRET_CLIS:
+            if prog == cli and re.search(rx, rest) and not (unless and unless[0](rest)):
                 return f'`{prog} {" ".join(args)[:40]}` prints secrets.'
         if prog in ('echo', 'printf') and SECRET_VAR.search(seg):
             return f'`{prog}` would print a secret variable.'

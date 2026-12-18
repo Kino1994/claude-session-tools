@@ -154,6 +154,19 @@ with tempfile.TemporaryDirectory() as d:
     rep = out.getvalue()
     check('1 of them are STILL IN USE' in rep and 'ROTATE' in rep and '.env (STRIPE_SECRET_KEY)' in rep, f'rotation report: {rep}')
     check(live not in rep and gone not in rep, 'rotation report printed a secret')
+# Secret-printing CLIs, refined in 0.4.3 (checked through check_bash: the verdict, not the deny)
+sys.path.insert(0, os.path.join(ROOT, 'hooks'))
+import guard_secrets
+for c in ['docker inspect web', 'docker container inspect web', "docker inspect -f '{{json .Config.Env}}' web",
+          'docker inspect --format "{{json .}}" web', 'docker compose config', 'docker compose -f prod.yml config',
+          'docker-compose config', 'npm config get //registry.npmjs.org/:_authToken', 'npm config get _auth',
+          'npm token list', 'railway variables', 'gh auth token', 'printenv STRIPE_KEY']:
+    check(guard_secrets.check_bash(c, '/'), f'should flag {c}')
+for c in ["docker inspect -f '{{.State.Status}}' web", 'docker inspect --format "{{.NetworkSettings.IPAddress}}" db',
+          'docker compose config --services', 'docker compose config --volumes', 'docker-compose config -q',
+          'docker compose ps', 'npm config get prefix', 'npm config get registry', 'npm config list', 'npm test']:
+    check(not guard_secrets.check_bash(c, '/'), f'should not flag {c}')
+
 # Quote-aware splitting: separators inside quotes are text, substitutions inside double quotes still run
 for c in ['grep -E "(foo|env|bar)" app.log', "grep -E '(a|printenv|b)' x", 'echo "a;env"', "awk -F'|' '{print $1}' f",
           'sed -n "s/x/y/p;env" f', "sed -i 's/a/b .env/' app.py", "awk '/x.env/ {print}' log.txt",'make build 2>&1 | tail -5', 'cmd &>/dev/null && echo ok',

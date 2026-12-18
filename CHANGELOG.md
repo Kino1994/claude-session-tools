@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3
+
+- Finer secret-printing CLI rules: `docker inspect -f '{{.State.Status}}'` (a format that doesn't touch
+  `Env`/`Config`) and `docker compose config --services|--volumes|--profiles|--images|-q` (names only) are
+  no longer flagged; `npm config get` is flagged only for auth settings (`_authToken`, `_auth`, `password`…),
+  not `prefix` or `registry`, and `npm config list` (npm already prints `(protected)`) is not.
+
 ## 0.4.2
 
 - Output masking scans the project three folder levels deep again (monorepos: `apps/web/.env`), skipping
