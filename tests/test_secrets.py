@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(['git', 'init', '-q', d]); open(os.path.join(d, '.gitignore'), 'w').write('.env*\n')
     B = lambda c: ('Bash', {'command': c})
     for t, ti in [B('python3 -c "print(open(\'.env\').read())"'), B("python3 -c 'import os; print(open(\".env\").read())'"),
-                  B('python3 -c "print(open(\\".env\\").read())"'), B("node -e \"require('fs').readFileSync('.env')\""),
+                  B('python3 -c "print(open(\\".env\\").read())"'), B("node -e \"console.log(require('fs').readFileSync('.env','utf8'))\""), B("node -p \"require('fs').readFileSync('.env','utf8')\""),
                   B("python3 -c 'import os; print(os.environ)'"), B("node -e 'console.log(process.env)'"),
                   B("bash -c 'cat .env'"), B('python3 - <<EOF\nprint(open(".env").read())\nEOF'),
                   B('grep -r FAKE .'), B('grep -rn FAKE'), B('grep -R FAKE sub'), B('rg -uu FAKE'),
@@ -54,6 +54,10 @@ with tempfile.TemporaryDirectory() as d:
     for t, ti in [B('grep -rl FAKE .'), B("grep -r --exclude='.env*' FAKE ."), B('grep -r FAKE --include=*.py .'),
                   B('rg FAKE'), B('rg --hidden FAKE'), B("rg -uu -g '!.env*' FAKE"), B('rg -t py FAKE'),
                   B('grep FAKE app.py'), B('python3 -c "print(1+1)"'), B('python3 manage.py runserver'),
+                  B("python3 -c 'import os; k=dict(l.split(\"=\",1) for l in open(\".env\")); call(k)'"),
+                  B("python3 - <<'EOF'\ns=open('README.md').read().replace('.env', '.env.local')\nEOF"),
+                  B("set -a; . ./.env; set +a; curl -s api | python3 -c 'import json,sys; print(json.load(sys.stdin))'"),
+                  B("grep -c KEY .env"), B('grep -rn "\\.env" src/'), B("grep -oE '^[A-Z_]+' .env"),
                   B("python3 -c 'import os; print(os.environ[\"HOME\"])'"), B('cp .env.example .env'),
                   ('Grep', {'pattern': 'FAKE'}), ('Grep', {'pattern': 'FAKE', 'output_mode': 'content', 'glob': '*.py'}),
                   ('Grep', {'pattern': 'FAKE', 'output_mode': 'content', 'type': 'py'})]:

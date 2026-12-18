@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+- Fixes false positives from 0.2.1, measured by replaying 17,675 past Bash calls (0.83% denied now, against 0.95% in 0.2.0 and 1.9% in 0.2.1):
+  - Inline code is denied only when it prints a secret file directly (`print(open('.env').read())`, `node -p`), not when it loads a key into a variable to use it, writes a key file, or only mentions `.env` in a string.
+  - Only the interpreter's own code is checked, not the rest of the command (`. app.env; curl … | python3 -c 'import json…'`).
+  - `grep -l/-c/-q` and `grep -o '^[A-Z_]+'` (key names only) pass on secret files; a grep pattern such as `"\.env"` is no longer read as a file name.
+- Guards `~/.claude/.credentials.json` (Claude's own OAuth token) and gcloud `application_default_credentials.json`.
+
 ## 0.2.1
 
 - Secret guard closes bypasses reported after 0.2.0:
