@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+- Output masking was slow: it walked all of `~/.config` and three levels of the project on every tool call
+  (about 2 s on a large home). The lists of secret files are now cached for 10 minutes (global and per
+  project), the project scan goes two levels deep: about 0.06 s per call, 0.4 s on a cold rescan.
+- The guard splits commands on `|`, `;`, `&` only outside quotes, so `grep -E "(a|env|b)"` or
+  `awk -F'|'` are no longer read as `env`. `$(...)` and backticks are still checked even inside double
+  quotes, except when captured into a variable (`KEY="$(cat api.key)" ./run`), which prints nothing.
+  `2>&1` and `&>` are not separators. Replay: 0.71% of past Bash calls flagged, from 1.01%.
+
 ## 0.4.0
 
 - **Mask instead of deny.** A new `PostToolUse` hook (`hooks/mask_output.py`) rewrites every tool's output
