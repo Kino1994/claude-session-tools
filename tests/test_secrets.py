@@ -104,4 +104,35 @@ with tempfile.TemporaryDirectory() as d:
     check(cnt == {'stripe': 1} or sum(cnt.values()) >= 1, f'incremental scan missed: {cnt}')
     check('sk_live_bbbb' not in data and 'sk_live_cccc' in data, 'partial line touched or new line missed')
     check(redact.redact_file(f) == {}, 'rescanned old bytes')
+
+# 0.3.0 patterns: caught
+for label, text in [('bearer header', 'curl -H "Authorization: Bearer abcDEF1234567890abcdef1234567890xyz" https://x'),
+                    ('curl -u', 'curl -u admin:S3cr3tPassw0rd https://x'), ('mysql -p', 'mysql -uroot -pS3cretPass db'),
+                    ('resend', 're_AbCdEf12_3456789012345678901234'), ('gocspx', 'GOCSPX-abcdefghijklmnopqrstuvwxyz12'),
+                    ('sendgrid', 'SG.abcdefghijklmnopqrstuv.abcdefghijklmnopqrstuvwxyz0123456789ABCDE'),
+                    ('telegram', '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1'), ('digitalocean', 'dop_v1_' + 'a' * 64),
+                    ('supabase', 'sbp_' + 'a1' * 20), ('pypi', 'pypi-AgEIcHlwaS5vcmc' + 'A' * 60),
+                    ('yaml', 'db_password: Xk9-pL2qq'), ('APP_KEY', 'TMB_APP_KEY=30e2aa59b6b279b6692b4deb6952')]:
+    check(redact.find_secrets(text), f'missed {label}')
+# ... and left alone
+for text in ['postgresql://postgres:<PASSWORD>@host/db', 'postgres://u:${PGPASS}@h/d', 'Authorization: Bearer <token>',
+             'Authorization: Bearer $RAILWAY_TOKEN', 'password: required', 'token: ${{ secrets.GH }}', 'mkdir -p /tmp/a/b',
+             'docker run -p 8080:80 img', 'curl -u "$U:$P" x', 'curl -u MIGADU_USER:API_KEY x', 'curl --user me:myPassword x',
+             'SORT_KEY=name', 'VAPID_PUBLIC_KEY=BPx9abcdefghijklmnop', 'PRO_LOOKUP_KEY="ferrovigia_pro_mes_1"',
+             '{"key": "session_identifier"}', 'the bearer of bad news', 'token = request.headers.get(x)', 'heldToken = token;']:
+    check(not redact.find_secrets(text), f'false positive: {text}')
+
+# Other stores: a tool-results text file and a JSON snapshot are masked in place, binary files skipped
+with tempfile.TemporaryDirectory() as d:
+    redact.STATE_DIR = os.path.join(d, 'state')
+    t, j, b = (os.path.join(d, n) for n in ('out.txt', 'snap.json', 'doc.pdf'))
+    open(t, 'w').write('log\nSTRIPE_SECRET=sk_live_' + 'd' * 24 + '\nend\n')
+    open(j, 'w').write(json.dumps({'env': 'API_KEY=abcdef123456789'}))
+    open(b, 'wb').write(b'%PDF\0\0 sk_live_' + b'e' * 24)
+    size = os.path.getsize(t)
+    check(redact.redact_text_file(t) and 'sk_live_dddd' not in open(t).read(), 'text file not redacted')
+    check(os.path.getsize(t) == size and open(t).read().startswith('log\n') and open(t).read().endswith('end\n'), 'text file damaged')
+    check(redact.redact_text_file(t) == {}, 'unchanged text file rescanned')
+    check(redact.redact_text_file(j) and json.load(open(j)), 'json snapshot not redacted or broken')
+    check(redact.redact_text_file(b) == {}, 'binary file touched')
 print('OK' if not fails else f'{fails} failures'); sys.exit(1 if fails else 0)

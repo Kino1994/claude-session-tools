@@ -1,16 +1,16 @@
 ---
 name: redact-transcripts
-description: Scan and scrub secrets (API keys, tokens, passwords, private keys, .env values, credentials in URLs) from Claude Code session transcripts in ~/.claude/projects. Use when the user asks to clean, redact or audit secrets in past sessions/transcripts, worries that a session saw a .env or key, or asks what the session-tools secret guard does.
+description: Scan and scrub secrets (API keys, tokens, passwords, private keys, .env values, credentials in URLs) from Claude Code session transcripts in ~/.claude/projects and the other files where Claude Code keeps what a session saw (prompt history, tool outputs, file snapshots, memory notes). Use when the user asks to clean, redact or audit secrets in past sessions/transcripts, worries that a session saw a .env or key, or asks what the session-tools secret guard does.
 ---
 
 # Redact transcripts
 
-Claude Code keeps every session as JSONL under `~/.claude/projects/`. Anything a tool printed (a `cat .env`, `env` output, a pasted key) stays there in plain text, on disk, outside the repo's `.gitignore`.
+Claude Code keeps every session as JSONL under `~/.claude/projects/`. Anything a tool printed (a `cat .env`, `env` output, a pasted key) stays there in plain text, on disk, outside the repo's `.gitignore`. Copies also land in `~/.claude/history.jsonl` (your prompts), `tool-results/` (large outputs), `file-history/` (snapshots of edited files, used by rewind) and memory notes, which are re-sent to the model every session. `--all` covers all of them; `--transcripts-only` limits it to the transcripts. Claude's own credentials and settings are never touched.
 
 Script: `${CLAUDE_SKILL_DIR}/redact.py`
 
 1. **Audit first**: `${CLAUDE_SKILL_DIR}/redact.py --all --dry-run` (or pass specific `.jsonl` files). It prints, per transcript, how many matches of each kind it found. It never prints the secret values. Large histories take minutes: run it in the background.
-2. **Redact** after the user confirms: same command without `--dry-run`. Each secret is overwritten in place by a mask of the same byte length (`[REDACTED:<kind>]****` or `****`), so files keep their size and inode and stay valid JSONL. It is safe on live transcripts, the current one included: appends that land meanwhile are not lost, and a line still being written is left for the next pass. There is no backup (it would keep the secret), and a resumed session sees the masks.
+2. **Redact** after the user confirms: same command without `--dry-run`. Each secret is overwritten in place by a mask of the same byte length (`[REDACTED:<kind>]****` or `****`), so files keep their size and inode and stay valid JSONL. It is safe on live transcripts, the current one included: appends that land meanwhile are not lost, and a line still being written is left for the next pass. There is no backup (it would keep the secret), a resumed session sees the masks, and rewinding to a masked file snapshot restores the mask.
    - Progress is saved per transcript in `~/.cache/session-tools/redact/`, so a second run only scans new bytes. `--full` rescans from the start (e.g. after the patterns change).
 3. **Remind the user** that redaction is at rest only. Anything already sent to the API went there, and any secret that appeared in a transcript should be **rotated**.
 

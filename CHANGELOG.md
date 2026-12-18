@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+- Redaction now covers the other places Claude Code keeps what a session saw, not just the transcripts:
+  prompt history (`history.jsonl`), large tool outputs (`projects/*/<session>/tool-results/`), snapshots of
+  edited files (`file-history/`, used by rewind), subagent model-call records, memory notes (re-sent to the
+  model every session), the paste cache and background jobs. `--all` includes them (`--transcripts-only` to
+  skip); the live worker also cleans what its own session wrote there. Claude's own credentials and config
+  (`.credentials.json`, `~/.claude.json`, settings) are never touched. Only the secret bytes are rewritten;
+  JSON files stay valid and binary files are skipped.
+- New patterns: `Authorization: Bearer|token|Basic …` and bare `Bearer …`, `curl -u user:pass`, `mysql -pPASS`,
+  Resend (`re_`), Google OAuth client secrets (`GOCSPX-`), SendGrid, Telegram bot tokens, DigitalOcean,
+  Supabase, PyPI, `*_KEY=` env names (`APP_KEY`), and unquoted YAML `password:` / `token:` values.
+- Fewer false positives: placeholders (`<PASSWORD>`, `${VAR}`, `$TOKEN`, `API_KEY`, `myPassword`), code
+  (`token = request.headers.get(…)`), public or lookup keys (`VAPID_PUBLIC_KEY`, `*_LOOKUP_KEY`).
+
 ## 0.2.2
 
 - Fixes false positives from 0.2.1, measured by replaying 17,675 past Bash calls (0.83% denied now, against 0.95% in 0.2.0 and 1.9% in 0.2.1):
