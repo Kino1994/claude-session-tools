@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1
+
+- Secret guard closes bypasses reported after 0.2.0:
+  - Inline code (`python -c`, `node -e`, `perl -e`, `php -r`, heredocs fed to an interpreter) that names a secret file, or prints the whole environment (`print(os.environ)`, `console.log(process.env)`).
+  - `bash -c` / `sh -c` / `eval` wrapping a blocked command.
+  - `$(env)` / `` `printenv` `` command substitutions.
+  - Recursive searches that would print lines from secret files: `grep -r`, `rg`/`ag` with hidden or ignored files included, and the `Grep` tool in `content` mode. They are denied only when the searched folder actually holds such files, and still pass with an exclusion (`--exclude='.env*'`, `-g '!.env*'`), a narrower `glob`/`type`/path, or file-list output (`-l`, `files_with_matches`).
+- Fewer false positives: heredoc bodies and backticks inside single quotes (a commit message mentioning `env`) are no longer checked as commands.
+
 ## 0.2.0
 
 - `redact-transcripts` skill: audits (`--dry-run`) and redacts secrets in `~/.claude/projects/**/*.jsonl`, historical or live. Secrets are masked in place at the same byte length (no temp file, no lost appends, only complete lines, every line re-validated as JSON), base64 blobs are skipped, and per-transcript offsets make later runs incremental (`--full` to rescan).
