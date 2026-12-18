@@ -349,10 +349,11 @@ def check_bash(cmd, cwd=None, depth=0):
             continue  # -l / -c / -q, or -o '^[A-Z_]+': file names, counts or key names only
         if prog in READERS or (prog in ('python', 'python3', 'node', 'ruby', 'perl') and ('-c' in args or '-e' in args)):
             files = args
-            if prog in ('grep', 'egrep', 'fgrep', 'rg', 'ag') and not any(a in ('-e', '-f', '--regexp', '--file') or
-                                                                       a.startswith(('--regexp=', '--file=')) for a in args):
+            if prog in ('grep', 'egrep', 'fgrep', 'rg', 'ag', 'sed', 'awk', 'gawk') and not any(
+                    a in ('-e', '-f', '--regexp', '--file', '--expression') or
+                    a.startswith(('--regexp=', '--file=', '--expression=')) for a in args):
                 pos = [a for a in args if not a.startswith('-')]
-                files = [a for a in args if a not in pos[:1]]  # the first positional is the pattern
+                files = [a for a in args if a not in pos[:1]]  # the first positional is the pattern / script
             for t in files:
                 if is_sensitive(t):
                     return f'`{prog}` would print the contents of `{t}`, which likely holds secrets.'

@@ -156,7 +156,7 @@ with tempfile.TemporaryDirectory() as d:
     check(live not in rep and gone not in rep, 'rotation report printed a secret')
 # Quote-aware splitting: separators inside quotes are text, substitutions inside double quotes still run
 for c in ['grep -E "(foo|env|bar)" app.log', "grep -E '(a|printenv|b)' x", 'echo "a;env"', "awk -F'|' '{print $1}' f",
-          'sed -n "s/x/y/p;env" f', 'make build 2>&1 | tail -5', 'cmd &>/dev/null && echo ok',
+          'sed -n "s/x/y/p;env" f', "sed -i 's/a/b .env/' app.py", "awk '/x.env/ {print}' log.txt",'make build 2>&1 | tail -5', 'cmd &>/dev/null && echo ok',
           'K="$(cat ~/.config/app/api.key)" ./run.sh', 'TOKEN=$(cat .env | cut -d= -f2) make deploy']:
     check(not guard('Bash', command=c), f'false positive on quoted separator: {c}')
 for c in ['echo "$(env)"', 'echo "`printenv`"','ls; env', 'ls | env', 'true && printenv',
