@@ -21,7 +21,7 @@
 - `SessionStart` hook (`hooks/check_context.py`): masks secrets in the project's memory notes and warns
   about secrets in `CLAUDE.md` files, which are re-sent to the model every session. Off with
   `SESSION_TOOLS_CONTEXT_CHECK=0`.
-- `tools/replay_guard.py` replays your past Bash calls through the guard; CI runs the tests on Python 3.9 and 3.12.
+- `tools/replay_guard.py` replays your past Bash calls through the guard; CI runs the tests on Python 3.10 and 3.13.
 
 ## 0.3.1
 
