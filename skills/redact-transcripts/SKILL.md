@@ -19,7 +19,9 @@ Never read the transcripts yourself to look for secrets, and never echo a value 
 
 ## What the plugin also does automatically
 
-- `PreToolUse` hook (`hooks/guard_secrets.py`): denies `Read`/`Grep`/`Bash` calls that would print `.env*` (not `.env.example`), private keys, `.aws/credentials`, `.netrc`, `.npmrc`, etc., or dump the whole environment (`env`, `printenv`). `source .env`, `--env-file .env` and `cut -d= -f1 .env` (key names only) are allowed. Bypass: `SESSION_TOOLS_ALLOW_SECRET_READS=1`.
-- Live redaction: `PostToolUse`, `UserPromptSubmit`, `Stop` and `SessionEnd` hooks start a detached worker (one per transcript, via `flock`) that masks the new bytes of the running session's transcript a couple of seconds after they're written. Disable with `SESSION_TOOLS_REDACT_LIVE=0`.
+- Output masking (`PostToolUse`, `hooks/mask_output.py`): every tool's output is rewritten before you see it; secret-shaped strings and the exact values from `.env`/key files and secret-named env vars become `[REDACTED:n chars]`, and after a read of a secret source every `KEY=value` is masked except harmless values. The masked version is what the transcript stores. So `cat .env` is fine: you see key names and harmless values. Never try to work around a mask; if you need a key, use it without printing it (`hooks/mask.py -f .env -- <command>` runs a command with the file loaded and masks its output).
+- `PreToolUse` guard (`hooks/guard_secrets.py`): recognises secret reads (files, `env`, `printenv`, `echo $API_KEY`, `railway variables`, `gh auth token`, inline code…). With masking on it denies nothing; with `SESSION_TOOLS_MASK_OUTPUT=0` it denies them.
+- `SessionStart` check: masks secrets in memory notes, warns about secrets in `CLAUDE.md`.
+- Live redaction: `PostToolUse`, `UserPromptSubmit`, `Stop` and `SessionEnd` hooks start a detached worker (one per transcript, via `flock`) that masks the new bytes of the running session's transcript, prompt history, tool outputs and file snapshots. Disable with `SESSION_TOOLS_REDACT_LIVE=0`.
 
-Both are pattern-based guardrails, not guarantees.
+All of it is pattern- and value-based: guardrails, not guarantees.
