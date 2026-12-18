@@ -6,9 +6,10 @@ GUARD = os.path.join(ROOT, 'hooks', 'guard_secrets.py')
 sys.path.insert(0, os.path.join(ROOT, 'skills', 'redact-transcripts'))
 import redact
 
-def guard(tool, **ti):
+def guard(tool, cwd=None, **ti):
     env = {k: v for k, v in os.environ.items() if k != 'SESSION_TOOLS_ALLOW_SECRET_READS'}
-    r = subprocess.run([sys.executable, GUARD], input=json.dumps({'tool_name': tool, 'tool_input': ti}),
+    payload = {'tool_name': tool, 'tool_input': ti, **({'cwd': cwd} if cwd else {})}
+    r = subprocess.run([sys.executable, GUARD], input=json.dumps(payload),
                        capture_output=True, text=True, env=env)
     return r.stdout.strip() != ''
 
@@ -28,6 +29,35 @@ for t, ti in [('Read', {'file_path': '/x/.env.example'}), ('Read', {'file_path':
               ('Bash', {'command': 'cut -d= -f1 .env'}), ('Bash', {'command': 'env FOO=1 make'}),
               ('Bash', {'command': 'docker run --env-file .env img'}), ('Bash', {'command': 'git status'})]:
     check(not guard(t, **ti), f'should allow {t} {ti}')
+
+# Text the shell never runs: heredoc bodies and backticks inside single quotes
+check(not guard('Bash', command="cat > notes.md <<'EOF'\nUse `env` or `printenv` to debug.\nEOF"), 'heredoc body as command')
+check(not guard('Bash', command="git commit -m 'guard: deny `env` dumps'"), 'single-quoted backticks as command')
+check(guard('Bash', command='echo "$(env)"'), 'should block $(env)')
+check(guard('Bash', command='echo "`printenv`"'), 'should block double-quoted backticks')
+check(guard('Bash', command="cat <<EOF\nx\nEOF\ncat .env"), 'should block command after heredoc')
+
+# Inline code, nested shells and recursive searches over a folder that holds a .env
+with tempfile.TemporaryDirectory() as d:
+    os.makedirs(os.path.join(d, 'sub'))
+    for f, body in (('.env', 'FAKE=1\n'), ('sub/.env.local', 'FAKE=1\n'), ('app.py', 'FAKE\n')):
+        open(os.path.join(d, f), 'w').write(body)
+    subprocess.run(['git', 'init', '-q', d]); open(os.path.join(d, '.gitignore'), 'w').write('.env*\n')
+    B = lambda c: ('Bash', {'command': c})
+    for t, ti in [B('python3 -c "print(open(\'.env\').read())"'), B("python3 -c 'import os; print(open(\".env\").read())'"),
+                  B('python3 -c "print(open(\\".env\\").read())"'), B("node -e \"require('fs').readFileSync('.env')\""),
+                  B("python3 -c 'import os; print(os.environ)'"), B("node -e 'console.log(process.env)'"),
+                  B("bash -c 'cat .env'"), B('python3 - <<EOF\nprint(open(".env").read())\nEOF'),
+                  B('grep -r FAKE .'), B('grep -rn FAKE'), B('grep -R FAKE sub'), B('rg -uu FAKE'),
+                  B('rg --hidden --no-ignore FAKE'), ('Grep', {'pattern': 'FAKE', 'output_mode': 'content'})]:
+        check(guard(t, cwd=d, **ti), f'should block {t} {ti}')
+    for t, ti in [B('grep -rl FAKE .'), B("grep -r --exclude='.env*' FAKE ."), B('grep -r FAKE --include=*.py .'),
+                  B('rg FAKE'), B('rg --hidden FAKE'), B("rg -uu -g '!.env*' FAKE"), B('rg -t py FAKE'),
+                  B('grep FAKE app.py'), B('python3 -c "print(1+1)"'), B('python3 manage.py runserver'),
+                  B("python3 -c 'import os; print(os.environ[\"HOME\"])'"), B('cp .env.example .env'),
+                  ('Grep', {'pattern': 'FAKE'}), ('Grep', {'pattern': 'FAKE', 'output_mode': 'content', 'glob': '*.py'}),
+                  ('Grep', {'pattern': 'FAKE', 'output_mode': 'content', 'type': 'py'})]:
+        check(not guard(t, cwd=d, **ti), f'should allow {t} {ti}')
 
 
 def red(text):
