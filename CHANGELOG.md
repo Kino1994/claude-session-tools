@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2
+
+- Output masking scans the project three folder levels deep again (monorepos: `apps/web/.env`), skipping
+  `node_modules`, `.venv`, `dist`, `build` and the like: 0.6 s cold from a folder holding many repos, then
+  cached for 10 minutes.
+- The guard no longer reads the script of `sed` / `awk` as a file name (`sed -i 's/a/b .env/' app.py`).
+
 ## 0.4.1
 
 - Output masking was slow: it walked all of `~/.config` and three levels of the project on every tool call

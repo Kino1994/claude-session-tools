@@ -25,6 +25,7 @@ KNOWN_GLOBS = ['~/.config/**/*.env', '~/.config/**/.env*', '~/.config/**/*.key',
 
 FILES_CACHE = os.path.expanduser('~/.cache/session-tools/secret-files.json')
 RESCAN_S = 600
+PROJECT_DEPTH = 3  # folder levels below cwd / git root scanned: ./.env, ./a/.env, ./a/b/.env
 
 
 def global_secret_files():
@@ -71,10 +72,14 @@ def project_secret_files(cwd):
         pass
     files = set()
     for base in {cwd, root}:
-        for depth in ('', '*/'):
-            for f in glob.glob(os.path.join(base, depth + '*')) + glob.glob(os.path.join(base, depth + '.*')):
-                if guard.is_sensitive(f) and os.path.isfile(f):
-                    files.add(f)
+        base = os.path.realpath(base)
+        top = base.count(os.sep)
+        for dp, dirs, fs in os.walk(base):  # three levels (monorepos: apps/web/.env), heavy folders skipped
+            if dp.count(os.sep) - top >= PROJECT_DEPTH:
+                dirs[:] = []
+            else:
+                dirs[:] = [d for d in dirs if d not in guard.SKIP_DIRS]
+            files.update(os.path.join(dp, f) for f in fs if guard.is_sensitive(f))
     try:
         c = json.load(open(FILES_CACHE)) if os.path.exists(FILES_CACHE) else {}
         c.setdefault('projects', {})[key] = {'at': time.time(), 'files': sorted(files)}
