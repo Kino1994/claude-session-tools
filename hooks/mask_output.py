@@ -23,22 +23,71 @@ CACHE = os.path.expanduser('~/.cache/session-tools/known-values.json')
 KNOWN_GLOBS = ['~/.config/**/*.env', '~/.config/**/.env*', '~/.config/**/*.key', '~/.env*']
 
 
-def secret_files(cwd):
+FILES_CACHE = os.path.expanduser('~/.cache/session-tools/secret-files.json')
+RESCAN_S = 600
+
+
+def global_secret_files():
+    """~/.config can be huge: walk it at most every RESCAN_S seconds, keep the list in between."""
+    try:
+        c = json.load(open(FILES_CACHE))
+        if time.time() - c['at'] < RESCAN_S:
+            return set(c['files'])
+    except Exception:
+        pass
     files = set()
     for g in KNOWN_GLOBS:
         files.update(glob.glob(os.path.expanduser(g), recursive=True))
+    try:
+        os.makedirs(os.path.dirname(FILES_CACHE), mode=0o700, exist_ok=True)
+        try:
+            prev = json.load(open(FILES_CACHE)).get('projects', {})
+        except Exception:
+            prev = {}
+        with open(FILES_CACHE + '.tmp', 'w') as fh:
+            json.dump({'at': time.time(), 'files': sorted(files), 'projects': prev}, fh)
+        os.replace(FILES_CACHE + '.tmp', FILES_CACHE)
+    except OSError:
+        pass
+    return files
+
+
+def project_secret_files(cwd):
+    """Secret files in cwd and its git root (two levels), cached per folder like the global list."""
+    key = os.path.realpath(cwd)
+    try:
+        c = json.load(open(FILES_CACHE))
+        hit = c.get('projects', {}).get(key)
+        if hit and time.time() - hit['at'] < RESCAN_S:
+            return set(hit['files'])
+    except Exception:
+        c = {}
     root = cwd
-    try:  # the project: cwd and its git root, two levels deep
+    try:
         import subprocess
         r = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=cwd, capture_output=True, text=True, timeout=2)
         root = r.stdout.strip() or cwd
     except Exception:
         pass
+    files = set()
     for base in {cwd, root}:
-        for depth in ('', '*/', '*/*/'):
-            for f in glob.glob(os.path.join(base, depth + '*'), recursive=False) + glob.glob(os.path.join(base, depth + '.*')):
-                if os.path.isfile(f) and guard.is_sensitive(f):
+        for depth in ('', '*/'):
+            for f in glob.glob(os.path.join(base, depth + '*')) + glob.glob(os.path.join(base, depth + '.*')):
+                if guard.is_sensitive(f) and os.path.isfile(f):
                     files.add(f)
+    try:
+        c = json.load(open(FILES_CACHE)) if os.path.exists(FILES_CACHE) else {}
+        c.setdefault('projects', {})[key] = {'at': time.time(), 'files': sorted(files)}
+        with open(FILES_CACHE + '.tmp', 'w') as fh:
+            json.dump(c, fh)
+        os.replace(FILES_CACHE + '.tmp', FILES_CACHE)
+    except Exception:
+        pass
+    return files
+
+
+def secret_files(cwd):
+    files = global_secret_files() | project_secret_files(cwd)
     return sorted(f for f in files if os.path.isfile(f) and os.path.getsize(f) < 1_000_000)
 
 

@@ -245,6 +245,48 @@ def inline_code(cmd):
     return out
 
 
+def split_commands(cmd):
+    """Split on | || && ; & and newlines outside quotes. Returns (segments, substitutions): the bodies
+    of $(...) and `...`, which the shell runs even inside double quotes, are returned separately and
+    blanked in place, so `grep -E "(a|env)"` stays one command but `echo "$(env)"` is still seen."""
+    segs, subs, cur, q, i, n = [], [], [], None, 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            q = None if c == "'" else q
+            cur.append(c); i += 1; continue
+        if c == '\\' and i + 1 < n:
+            cur.append(cmd[i:i + 2]); i += 2; continue
+        if c == '$' and cmd[i + 1:i + 2] == '(' and cmd[i + 2:i + 3] != '(':
+            depth, j = 1, i + 2
+            while j < n and depth:
+                depth += {'(': 1, ')': -1}.get(cmd[j], 0)
+                j += 1
+            if not re.search(r'[A-Za-z_][A-Za-z0-9_]*="?$', ''.join(cur)):  # VAR=$(...) captures, prints nothing
+                subs.append(cmd[i + 2:j - 1])
+            cur.append(' '); i = j; continue
+        if c == '`':
+            j = cmd.find('`', i + 1)
+            j = n if j < 0 else j
+            if not re.search(r'[A-Za-z_][A-Za-z0-9_]*="?$', ''.join(cur)):
+                subs.append(cmd[i + 1:j])
+            cur.append(' '); i = j + 1; continue
+        if q == '"':
+            q = None if c == '"' else q
+            cur.append(c); i += 1; continue
+        if c in '\'"':
+            q = c; cur.append(c); i += 1; continue
+        if c == '&' and (cmd[i - 1:i] in ('>', '<') or cmd[i + 1:i + 2] == '>'):
+            cur.append(c); i += 1; continue  # 2>&1, &>file: redirections, not separators
+        if c in '|;&\n':
+            segs.append(''.join(cur)); cur = []
+            i += 2 if cmd[i:i + 2] in ('||', '&&') else 1
+            continue
+        cur.append(c); i += 1
+    segs.append(''.join(cur))
+    return [s for s in segs if s.strip()], subs
+
+
 def check_bash(cmd, cwd=None, depth=0):
     cwd = cwd or os.getcwd()
     for code in inline_code(cmd):
@@ -257,7 +299,12 @@ def check_bash(cmd, cwd=None, depth=0):
         if ENV_DUMP_CODE.search(code):
             return 'Inline code would print every environment variable, including secrets.'
     cmd = literal_text_out(cmd)
-    segments = re.split(r'\|\||&&|[|;&\n]|\$\(|`', cmd)
+    segments, subs = split_commands(cmd)
+    for sub in subs:  # $(...) and `...` run even inside double quotes
+        if depth < 3:
+            r = check_bash(sub, cwd, depth + 1)
+            if r:
+                return r
     for seg in segments:
         try:
             toks = shlex.split(seg, posix=True)

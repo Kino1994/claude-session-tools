@@ -154,6 +154,15 @@ with tempfile.TemporaryDirectory() as d:
     rep = out.getvalue()
     check('1 of them are STILL IN USE' in rep and 'ROTATE' in rep and '.env (STRIPE_SECRET_KEY)' in rep, f'rotation report: {rep}')
     check(live not in rep and gone not in rep, 'rotation report printed a secret')
+# Quote-aware splitting: separators inside quotes are text, substitutions inside double quotes still run
+for c in ['grep -E "(foo|env|bar)" app.log', "grep -E '(a|printenv|b)' x", 'echo "a;env"', "awk -F'|' '{print $1}' f",
+          'sed -n "s/x/y/p;env" f', 'make build 2>&1 | tail -5', 'cmd &>/dev/null && echo ok',
+          'K="$(cat ~/.config/app/api.key)" ./run.sh', 'TOKEN=$(cat .env | cut -d= -f2) make deploy']:
+    check(not guard('Bash', command=c), f'false positive on quoted separator: {c}')
+for c in ['echo "$(env)"', 'echo "`printenv`"','ls; env', 'ls | env', 'true && printenv',
+          'echo "$(echo "$(cat .env)")"', 'make 2>&1 | env', 'echo "key: $(cat .env)"']:
+    check(guard('Bash', command=c), f'should block {c}')
+
 # 0.4: PostToolUse output masking (payload shapes captured from Claude Code)
 MASKER = os.path.join(ROOT, 'hooks', 'mask_output.py')
 GUARD_MODE = lambda payload: subprocess.run([sys.executable, GUARD], input=json.dumps(payload), capture_output=True,
