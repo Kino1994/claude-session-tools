@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0
+
+- **Mask instead of deny.** A new `PostToolUse` hook (`hooks/mask_output.py`) rewrites every tool's output
+  through `updatedToolOutput` before Claude sees it, and Claude Code stores that masked version in the
+  transcript: the value reaches neither the model nor the disk. Calls the guard used to deny now run, so
+  `cat .env` shows `STRIPE_KEY=[REDACTED:32 chars]`, `DEBUG=true`. Replaying 17,799 past Bash calls: 0 denied.
+  - Always masked: anything shaped like a secret, and the exact values of secrets this machine holds
+    (`.env`/`*.env`/`*.key` files in the project and `~/.config`, secret-named environment variables),
+    wherever they show up, so a script or server that echoes an untyped token is covered too.
+  - When the call read a secret source, every `KEY=value` is masked too, except harmless values
+    (booleans, numbers, plain URLs, short words), so Claude still sees which keys exist.
+  - `SESSION_TOOLS_MASK_OUTPUT=0` brings back the 0.3 behaviour (deny).
+- The guard now also recognises commands that print secrets without naming a file: `printenv VAR`,
+  `echo $…KEY`, `railway variables`, `heroku config`, `gh auth token`, `kubectl … secret`, `docker inspect`,
+  `aws configure export-credentials`, `gcloud auth print-access-token`, `stripe config`, `vercel env pull`,
+  `op read`, `vault kv get`, `/proc/*/environ` and more.
+- `hooks/mask.py`: the masker as a filter (`cmd | mask.py`) and as **envmask** (`mask.py -f .env -- cmd`):
+  runs a command with the env file loaded and masks those values in its stdout/stderr, keeping its exit code.
+- `SessionStart` hook (`hooks/check_context.py`): masks secrets in the project's memory notes and warns
+  about secrets in `CLAUDE.md` files, which are re-sent to the model every session. Off with
+  `SESSION_TOOLS_CONTEXT_CHECK=0`.
+- `tools/replay_guard.py` replays your past Bash calls through the guard; CI runs the tests on Python 3.10 and 3.13.
+
 ## 0.3.1
 
 - Leak ledger and rotation check. Every secret redact.py masks is recorded in

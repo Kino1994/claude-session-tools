@@ -8,6 +8,7 @@ import redact
 
 def guard(tool, cwd=None, **ti):
     env = {k: v for k, v in os.environ.items() if k != 'SESSION_TOOLS_ALLOW_SECRET_READS'}
+    env['SESSION_TOOLS_MASK_OUTPUT'] = '0'  # deny mode: the guard's own verdict
     payload = {'tool_name': tool, 'tool_input': ti, **({'cwd': cwd} if cwd else {})}
     r = subprocess.run([sys.executable, GUARD], input=json.dumps(payload),
                        capture_output=True, text=True, env=env)
@@ -153,4 +154,36 @@ with tempfile.TemporaryDirectory() as d:
     rep = out.getvalue()
     check('1 of them are STILL IN USE' in rep and 'ROTATE' in rep and '.env (STRIPE_SECRET_KEY)' in rep, f'rotation report: {rep}')
     check(live not in rep and gone not in rep, 'rotation report printed a secret')
+# 0.4: PostToolUse output masking (payload shapes captured from Claude Code)
+MASKER = os.path.join(ROOT, 'hooks', 'mask_output.py')
+GUARD_MODE = lambda payload: subprocess.run([sys.executable, GUARD], input=json.dumps(payload), capture_output=True,
+                                            text=True, env={**os.environ, 'SESSION_TOOLS_MASK_OUTPUT': '1'}).stdout
+with tempfile.TemporaryDirectory() as d:
+    key = 'sk_live_' + 'Q7x' * 8
+    cf = 'abcDEF123ghiJKL456mnoPQR789stuVWX0'  # no recognisable shape: only known-value masking catches it
+    open(os.path.join(d, '.env'), 'w').write(f'STRIPE_KEY={key}\nCF_API={cf}\nDEBUG=true\nPORT=3000\n')
+    env = {**os.environ, 'HOME': d, 'SESSION_TOOLS_MASK_OUTPUT': '1'}
+
+    def post(tool, ti, resp):
+        r = subprocess.run([sys.executable, MASKER], capture_output=True, text=True, env=env,
+                           input=json.dumps({'tool_name': tool, 'tool_input': ti, 'tool_response': resp, 'cwd': d}))
+        return json.loads(r.stdout)['hookSpecificOutput']['updatedToolOutput'] if r.stdout.strip() else None
+
+    bash = {'stdout': f'STRIPE_KEY={key}\nCF_API={cf}\nDEBUG=true\nPORT=3000', 'stderr': '', 'interrupted': False, 'isImage': False}
+    out = post('Bash', {'command': 'cat .env'}, bash)
+    check(out and key not in json.dumps(out) and cf not in json.dumps(out), 'cat .env output not masked')
+    check(out and 'DEBUG=true' in out['stdout'] and 'PORT=3000' in out['stdout'] and 'STRIPE_KEY=' in out['stdout'],
+          'harmless values or key names lost')
+    check(out and set(out) == set(bash), 'Bash output shape changed')
+    read = {'type': 'text', 'file': {'filePath': os.path.join(d, '.env'), 'content': bash['stdout'], 'numLines': 4,
+                                     'startLine': 1, 'totalLines': 4}}
+    out = post('Read', {'file_path': os.path.join(d, '.env')}, read)
+    check(out and key not in json.dumps(out) and out['file']['filePath'] == read['file']['filePath'], 'Read not masked')
+    # a command the guard knows nothing about prints the untyped token: known-value masking
+    out = post('Bash', {'command': './deploy.sh'}, {**bash, 'stdout': f'deploying with token {cf} ok'})
+    check(out and cf not in out['stdout'] and 'deploying with token' in out['stdout'], 'known value not masked')
+    # ordinary code output is left alone (no assignment masking outside secret sources)
+    code = {**bash, 'stdout': 'TIMEOUT = 30\nname = "build_cache"\nresult = compute(x)'}
+    check(post('Bash', {'command': 'cat app.py'}, code) is None, 'ordinary output changed')
+    check(GUARD_MODE({'tool_name': 'Bash', 'tool_input': {'command': 'cat .env'}}).strip() == '', 'guard denies in mask mode')
 print('OK' if not fails else f'{fails} failures'); sys.exit(1 if fails else 0)

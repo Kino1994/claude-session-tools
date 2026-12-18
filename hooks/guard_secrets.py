@@ -20,6 +20,20 @@ READERS = {'cat', 'tac', 'less', 'more', 'most', 'head', 'tail', 'bat', 'batcat'
            'diff', 'jq', 'yq', 'view', 'vim', 'vi', 'nano', 'emacs', 'column', 'tee', 'paste', 'fold', 'openssl',
            'dotenv', 'type', 'Get-Content', 'gc'}
 ENV_DUMPERS = {'printenv', 'env', 'export', 'set', 'declare'}
+# Commands that print secrets with no secret file on the command line: (program, regex on the rest)
+SECRET_CLIS = [
+    ('printenv', r'\S'), ('railway', r'^\s*(?:variables|vars|variable)\b'), ('heroku', r'^\s*config\b'),
+    ('gh', r'^\s*auth\s+(?:token|status\s+.*-t|status\s+.*--show-token)'), ('kubectl', r'\bsecrets?\b'),
+    ('docker', r'^\s*(?:inspect|container\s+inspect|compose\s+config)\b'), ('docker-compose', r'^\s*config\b'),
+    ('aws', r'^\s*(?:configure\s+(?:get|export-credentials)|sts\s+get-session-token|secretsmanager\s+get-secret-value|ssm\s+get-parameters?\b.*--with-decryption)'),
+    ('gcloud', r'\bprint-(?:access|identity)-token\b|\bsecrets\s+versions\s+access\b'),
+    ('stripe', r'^\s*config\b'), ('vercel', r'^\s*env\s+(?:pull|ls)\b'), ('netlify', r'^\s*env:(?:list|get)\b'),
+    ('doppler', r'^\s*secrets\b'), ('op', r'^\s*(?:read|item\s+get)\b'), ('vault', r'^\s*(?:kv\s+get|read)\b'),
+    ('pass', r'^\s*(?:show\s+)?\S'), ('security', r'find-(?:generic|internet)-password\b.*-[wg]'),
+    ('wrangler', r'\bsecret\b'), ('npm', r'^\s*(?:token\s+list|config\s+(?:get|list)\b)'),
+    ('git', r'^\s*(?:config\b.*credential|credential\s+fill)'), ('supabase', r'\bstatus\b|\bsecrets\s+list\b'),
+]
+SECRET_VAR = re.compile(r'\$\{?[A-Za-z_]*(?:KEY|TOKEN|SECRET|PASSW(?:OR)?D|PASSPHRASE|CREDENTIAL|DSN)[A-Za-z_]*\}?', re.I)
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'}
 # Inline code: python -c, node -e, perl -e, php -r, ... or a heredoc fed to an interpreter.
 INLINE_CODE = re.compile(r'(?:^|[\s;&|(`/])(?:python[\d.]*|pypy3?|node|nodejs|deno|bun|ruby|perl|php|Rscript|osascript)\b'
@@ -261,6 +275,14 @@ def check_bash(cmd, cwd=None, depth=0):
             if (prog in ('printenv', 'env') and flags_only) or (prog in ('export', 'declare') and args in (['-p'], ['-x'], ['-px'])) \
                     or (prog == 'set' and not args):
                 return f'`{prog}` would print every environment variable, including secrets.'
+        rest = seg.split(toks[0], 1)[-1] if toks[0] in seg else ' '.join(args)
+        for cli, rx in SECRET_CLIS:
+            if prog == cli and re.search(rx, rest):
+                return f'`{prog} {" ".join(args)[:40]}` prints secrets.'
+        if prog in ('echo', 'printf') and SECRET_VAR.search(seg):
+            return f'`{prog}` would print a secret variable.'
+        if prog in READERS and any(re.match(r'^/proc/[^/]+/environ$', a) for a in args):
+            return f'`{prog}` would print a process environment.'
         if prog in SHELLS and '-c' in args and depth < 3:
             inner = args[args.index('-c') + 1] if args.index('-c') + 1 < len(args) else ''
             r = check_bash(inner, cwd, depth + 1)
@@ -294,9 +316,24 @@ def check_bash(cmd, cwd=None, depth=0):
     return None
 
 
+def check_grep_tool(ti, cwd):
+    if ti.get('output_mode') != 'content' or ti.get('type'):
+        return None
+    root = os.path.join(cwd, os.path.expanduser(ti.get('path') or '.'))
+    glob = ti.get('glob')
+    found = [f for f in find_sensitive(root) if not glob or glob_match(f, glob)]
+    if found:
+        return (f'Searching for content here would also read {leak_report(found, cwd)} and return the secret '
+                'lines it matches. Narrow `path`, set `glob` or `type` to the files you need, or use '
+                'output_mode "files_with_matches".')
+    return None
+
+
 def main():
     if os.environ.get('SESSION_TOOLS_ALLOW_SECRET_READS') == '1':
         return 0
+    if os.environ.get('SESSION_TOOLS_MASK_OUTPUT', '1') != '0':
+        return 0  # 0.4+: nothing is denied; the PostToolUse hook masks the output instead
     try:
         data = json.load(sys.stdin)
     except Exception:
@@ -312,14 +349,8 @@ def main():
         cwd = data.get('cwd') or os.getcwd()
         if is_sensitive(ti.get('path')) or is_sensitive(ti.get('glob')):
             reason = f'Searching `{ti.get("path") or ti.get("glob")}` would expose secret values.'
-        elif ti.get('output_mode') == 'content' and not ti.get('type'):
-            root = os.path.join(cwd, os.path.expanduser(ti.get('path') or '.'))
-            glob = ti.get('glob')
-            found = [f for f in find_sensitive(root) if not glob or glob_match(f, glob)]
-            if found:
-                reason = (f'Searching for content here would also read {leak_report(found, cwd)} and return the secret '
-                          'lines it matches. Narrow `path`, set `glob` or `type` to the files you need, or use '
-                          'output_mode "files_with_matches".')
+        else:
+            reason = check_grep_tool(ti, cwd)
     elif tool == 'Bash':
         reason = check_bash(ti.get('command', ''), data.get('cwd'))
     if not reason:
