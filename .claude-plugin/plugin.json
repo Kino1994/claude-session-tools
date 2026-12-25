@@ -1,0 +1,9 @@
+{
+  "name": "session-tools",
+  "version": "0.4.4",
+  "description": "Spawn remote-controllable background Claude Code sessions on your machine, and discover/probe past sessions per folder, and keep secrets out of session transcripts.",
+  "author": { "name": "Kino1994", "url": "https://github.com/Kino1994" },
+  "repository": "https://github.com/Kino1994/claude-session-tools",
+  "license": "MIT",
+  "keywords": ["sessions", "remote-control", "resume", "background", "secrets", "redaction"]
+}
